@@ -5,4 +5,12 @@
 [Paths]
 dev_repo_root = D:\UE\MyProjectDev
 cgi_repo_root = D:\UE\MyProjectCGI
-ue_root = C:\Program Files\Epic Games\UE_5.5
+ue_root = C:\Program Files\Epic Games\UE_5.7
+
+[UnrealEngine]
+# package.py selects the first entry by default. Use forward slashes in JSON paths.
+# Replace the source entry's path with the root of your Unreal Engine checkout.
+installs = [
+    ["UE 5.7 (Installed)", "C:/Program Files/Epic Games/UE_5.7"],
+    ["UE 5.7 (Full Source)", "D:/UE/UnrealEngine"]
+    ]

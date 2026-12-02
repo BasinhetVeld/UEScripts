@@ -1,48 +1,50 @@
 import os
+import shutil
 import subprocess
 import tkinter as tk
-from tkinter import filedialog, messagebox
-from common.automation_common import get_project_root, find_uproject, load_ue_root, bring_console_to_front
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
-# Global data that's set once and will not change throughout program execution
-@dataclass
-class GlobalData:
-    project_root: str
-    engine_root: str
-    runuat_path: str
-    project_name: str
+from common.automation_common import bring_console_to_front, find_uproject, get_project_root, load_ue_installs
+
+@dataclass(frozen=True)
+class PackagingContext:
+    uproject_file: Path
+    engine_root: Path
+
+    @property
+    def uat_path(self) -> Path:
+        return self.engine_root / "Engine" / "Build" / "BatchFiles" / "RunUAT.bat"
+
+    @property
+    def editor_path(self) -> Path:
+        return self.engine_root / "Engine" / "Binaries" / "Win64" / "UnrealEditor-Cmd.exe"
 
 def build_command(
-    global_data: GlobalData,
+    context: PackagingContext,
     build_config: str,
-    full_rebuild: bool,
     output_dir: str,
     platform: str
 ) -> str:
-    unreal_cmd = os.path.join(global_data.engine_root, "Engine", "Binaries", "Win64", "UnrealEditor-Cmd.exe")
-    uproject_file = os.path.join(global_data.project_root, global_data.project_name + ".uproject")
-
     args = [
-        f"-ScriptsForProject=\"{uproject_file}\"",
+        f'"{context.uat_path}"',
+        f"-ScriptsForProject=\"{context.uproject_file}\"",
         "Turnkey",
         "-command=VerifySdk",
         f"-platform={platform}",
         "-UpdateIfNeeded",
         "-EditorIO",
         "-EditorIOPort=55930",
-        f"-project=\"{uproject_file}\"",
+        f"-project=\"{context.uproject_file}\"",
         "BuildCookRun",
         "-nop4",
         "-utf8output",
         "-cook",
-        f"-project=\"{uproject_file}\"",
-        f"-target={os.path.splitext(global_data.project_name)[0]}",
-        f"-unrealexe=\"{unreal_cmd}\"",
+        f"-project=\"{context.uproject_file}\"",
+        f"-target={context.uproject_file.stem}",
+        f"-unrealexe=\"{context.editor_path}\"",
         f"-platform={platform}",
-        "-installed",
         "-stage",
         "-archive",
         "-package",
@@ -55,13 +57,14 @@ def build_command(
         f"-clientconfig={build_config}"
     ]
 
-    if full_rebuild:
-        args.extend(["-clean", "-forcecook"])
+    installed_build_marker = context.engine_root / "Engine" / "Build" / "InstalledBuild.txt"
+    if installed_build_marker.is_file():
+        args.extend(["-installed", "-nocompile", "-nocompileuat"])
 
     return " ".join(args)
 
-def move_packaging_includes(global_data: GlobalData, output_dir: str):
-    source_dir = Path(os.path.join(global_data.project_root, "Script", "PackagingIncludes"))
+def move_packaging_includes(context: PackagingContext, output_dir: str):
+    source_dir = context.uproject_file.parent / "Script" / "PackagingIncludes"
     output_dir = Path(output_dir)
     
     if not os.path.exists(source_dir):
@@ -87,31 +90,19 @@ def move_packaging_includes(global_data: GlobalData, output_dir: str):
             print(f"Failed to copy {item} to {dest_item}: {e}")
 
 
-def run_packaging(cmd_args: str, global_data: GlobalData, output_dir: str) -> bool :
-    try:
-        bring_console_to_front()
-
-        full_command = '"' + global_data.runuat_path + '" ' + cmd_args + ' -nocompile -nocompileuat'
-
-        print("command\n")
-        print(full_command)
-
-        subprocess.run(full_command, shell=True, check=True)
-
-        move_packaging_includes(global_data, output_dir)
-        
-        return True
-    except subprocess.CalledProcessError as e:
-        print(f"Packaging failed.\n\n{e}")
-    return False
+def run_packaging(command: str, context: PackagingContext, output_dir: str) -> None:
+    bring_console_to_front()
+    print(command, flush=True)
+    subprocess.run(command, shell=True, check=True)
+    move_packaging_includes(context, output_dir)
     
-def preinstall_pixelstreaming(global_data: GlobalData, output_dir: str, ):
+def preinstall_pixelstreaming(context: PackagingContext, output_dir: str):
     print("Pre-installing pixel streaming web-servers")
-    project_root = os.path.join(output_dir, "Windows", global_data.project_name)
+    project_root = os.path.join(output_dir, "Windows", context.uproject_file.stem)
     webservers_dir = os.path.join(project_root, "Samples", "PixelStreaming", "WebServers")
     get_ps_servers = os.path.join(webservers_dir, "get_ps_servers.bat")
     ps_setup_script = os.path.join(os.path.dirname(__file__), "utils", "prebuild_ue_ps_servers.bat")
-    ps_ue_scripts_location = os.path.join(output_dir, "Windows", global_data.project_name, "Samples", "PixelStreaming", "WebServers", "SignallingWebServer", "platform_scripts", "cmd")
+    ps_ue_scripts_location = os.path.join(webservers_dir, "SignallingWebServer", "platform_scripts", "cmd")
     symbolic_links_script = os.path.join(os.path.dirname(__file__), "utils", "MaterializeSymbolicLinks.ps1")
     
     if not os.path.exists(get_ps_servers):
@@ -165,99 +156,121 @@ def preinstall_pixelstreaming(global_data: GlobalData, output_dir: str, ):
         
         
 
-def create_ui():
-    engine_root = str(load_ue_root())
-    project_root = get_project_root()
-    
-    global_data = GlobalData(
-        project_root = project_root,
-        engine_root = engine_root,
-        runuat_path = str(os.path.join(engine_root, "Engine", "Build", "BatchFiles", "RunUAT.bat")),
-        project_name = os.path.splitext(find_uproject(project_root).name)[0]
-    )
-
+def create_ui() -> int:
     root = tk.Tk()
     root.title("Unreal Build Packager")
     root.geometry("1024x540")
 
-    cached_command_string = tk.StringVar()
+    try:
+        engine_installs = load_ue_installs()
+        project_root = get_project_root()
+        uproject_file = find_uproject(project_root)
+    except (OSError, RuntimeError) as exc:
+        root.withdraw()
+        messagebox.showerror("Packager setup failed", str(exc), parent=root)
+        root.destroy()
+        return 1
 
     def update_command_preview(*_):
-        cached_command_string.set(build_command(
-            global_data=global_data,
+        context = PackagingContext(uproject_file, engine_installs[engine_var.get()])
+        output_dir = output_dir_var.get()
+        command = build_command(
+            context=context,
             build_config=build_config_var.get(),
-            full_rebuild=b_full_rebuild.get(),
-            output_dir=output_dir_var.get(),
+            output_dir=output_dir,
             platform=platform_var.get()
-        ))
+        )
 	
+        command_display.configure(state="normal")
         command_display.delete("1.0", tk.END)
-        command_display.insert(tk.END, f'"{global_data.runuat_path}" {cached_command_string.get()}')
+        command_display.insert(tk.END, command)
+        command_display.configure(state="disabled")
+        return command, context, output_dir
 
     padding_options = {"padx": 10, "pady": 5, "sticky": "w"}
 
+    tk.Label(root, text="Unreal Engine:").grid(row=0, column=0, **padding_options)
+    engine_names = list(engine_installs)
+    engine_var = tk.StringVar(value=engine_names[0])
+    engine_selector = ttk.Combobox(
+        root, textvariable=engine_var, values=engine_names, state="readonly", width=35
+    )
+    engine_selector.grid(row=0, column=1, **padding_options)
+    engine_selector.bind("<<ComboboxSelected>>", update_command_preview)
+
     # Build Config
-    tk.Label(root, text="Build Config:").grid(row=0, column=0, **padding_options)
-    build_config_var = tk.StringVar(value="Development")
-    tk.OptionMenu(root, build_config_var, "Debug", "Development", "Shipping", command=lambda _: update_command_preview())\
-        .grid(row=0, column=1, **padding_options)
+    tk.Label(root, text="Build Config:").grid(row=1, column=0, **padding_options)
+    build_config_var = tk.StringVar(value="Test")
+    tk.OptionMenu(root, build_config_var, "Debug", "Development", "Test", "Shipping", command=update_command_preview)\
+        .grid(row=1, column=1, **padding_options)
 
-    CurrentRow:int = 1
-
-    # Full Rebuild
-    b_full_rebuild = tk.BooleanVar()
-    tk.Checkbutton(root, text="Full Rebuild & Recook", variable=b_full_rebuild, command=update_command_preview)\
-        .grid(row=CurrentRow, column=1, **padding_options)
-    CurrentRow += 1
+    current_row = 2
     
     # Whether to pre-install pixel streaming (if applicable)
     b_preinstall_pixelstreaming = tk.BooleanVar(value=False)
     tk.Checkbutton(root, text="Preinstall Pixelstreaming (if applicable)", variable = b_preinstall_pixelstreaming)\
-        .grid(row=CurrentRow, column=1, **padding_options)
-    CurrentRow += 1
+        .grid(row=current_row, column=1, **padding_options)
+    current_row += 1
 
     # Output Directory
-    tk.Label(root, text="Output Directory:").grid(row=3, column=0, **padding_options)
-    default_output_dir = os.path.join(global_data.project_root, "Packaged")
+    tk.Label(root, text="Output Directory:").grid(row=current_row, column=0, **padding_options)
+    default_output_dir = str(project_root / "Packaged")
     output_dir_var = tk.StringVar(value=default_output_dir)
-    tk.Entry(root, textvariable=output_dir_var, width=60).grid(row=CurrentRow, column=1, **padding_options)
+    tk.Entry(root, textvariable=output_dir_var, width=60).grid(row=current_row, column=1, **padding_options)
 
     def browse_and_update():
         selected = filedialog.askdirectory()
         if selected:
             output_dir_var.set(selected)
-            update_command_preview()
 
-    tk.Button(root, text="Browse", command=browse_and_update).grid(row=CurrentRow, column=2, **padding_options)
-    output_dir_var.trace_add("write", lambda *_: update_command_preview())
-    CurrentRow += 1
+    tk.Button(root, text="Browse", command=browse_and_update).grid(row=current_row, column=2, **padding_options)
+    output_dir_var.trace_add("write", update_command_preview)
+    current_row += 1
 
     # Platform
-    tk.Label(root, text="Target Platform:").grid(row=4, column=0, **padding_options)
+    tk.Label(root, text="Target Platform:").grid(row=current_row, column=0, **padding_options)
     platform_var = tk.StringVar(value="Win64")
-    tk.OptionMenu(root, platform_var, "Win64", "Android", "iOS", command=lambda _: update_command_preview())\
-        .grid(row=CurrentRow, column=1, **padding_options)
-    CurrentRow += 1
+    tk.OptionMenu(root, platform_var, "Win64", "Android", "iOS", command=update_command_preview)\
+        .grid(row=current_row, column=1, **padding_options)
+    current_row += 1
 
     # Command Preview
-    tk.Label(root, text="Command Preview:").grid(row=5, column=0, **padding_options)
-    command_display = tk.Text(root, width=100, height=10, wrap="word")
-    command_display.grid(row=CurrentRow, column=1, columnspan=2, **padding_options)
-    CurrentRow += 1
+    tk.Label(root, text="Command Preview:").grid(row=current_row, column=0, **padding_options)
+    command_display = tk.Text(root, width=100, height=10, wrap="word", state="disabled")
+    command_display.grid(row=current_row, column=1, columnspan=2, **padding_options)
+    current_row += 1
 
     def execute_packaging():
-        run_packaging(cached_command_string.get(), global_data, output_dir_var.get())
-        if b_preinstall_pixelstreaming.get():
-            preinstall_pixelstreaming(global_data, output_dir_var.get())
+        try:
+            command, context, output_dir = update_command_preview()
+            if not context.uat_path.is_file():
+                raise RuntimeError(
+                    f"RunUAT.bat is missing at {context.uat_path}.\n"
+                    "Check the selected engine path in project.config."
+                )
+            if not context.editor_path.is_file():
+                raise RuntimeError(
+                    f"UnrealEditor-Cmd.exe is missing at {context.editor_path}.\n"
+                    "Build or install the Win64 editor first."
+                )
+
+            run_packaging(command, context, output_dir)
+            if b_preinstall_pixelstreaming.get():
+                preinstall_pixelstreaming(context, output_dir)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            message = f"{engine_var.get()}\n\n{exc}"
+            print(f"Packaging failed: {message}")
+            messagebox.showerror("Packaging failed", message, parent=root)
+            return
         print("Packaging completed!")
 
     # Run Button
     tk.Button(root, text="Package", command=execute_packaging)\
-        .grid(row=CurrentRow, column=1, **padding_options)
-    CurrentRow += 1
+        .grid(row=current_row, column=1, **padding_options)
 
     update_command_preview()
     root.mainloop()
+    return 0
 
 if __name__ == "__main__":
-    create_ui()
+    raise SystemExit(create_ui())
