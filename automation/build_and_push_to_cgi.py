@@ -133,8 +133,37 @@ def delete_old_files(dry_run=False):
                     target_path.unlink()
 
 ##
+#  Returns the entries of a directory listing that are plugin source code and must not reach the CGI repo:
+#  the 'Source' folder of a plugin, which is any folder holding a .uplugin descriptor, at any depth
+#  (for example Plugins/Core/MyPlugin/Source or Plugins/Marketplace/Vendor/OtherPlugin/Source).
+#  Everything else in the plugin (Binaries, Content, Config, Resources, Shaders, the .uplugin) is kept;
+#  the editor loads a plugin without a Source folder from its prebuilt Binaries.
+#  Signature matches the 'ignore' callable of shutil.copytree: directory path and the names it contains.
+##
+def strip_plugin_source(directory, names, dry_run=False):
+    if not any(name.lower().endswith(".uplugin") for name in names):
+        return set()
+
+    stripped = {name for name in names if name.lower() == "source" and os.path.isdir(os.path.join(directory, name))}
+    for name in sorted(stripped):
+        source_path = Path(directory) / name
+        print(f"Would skip plugin source: {source_path}" if dry_run else f"Skipping plugin source: {source_path}")
+    return stripped
+
+##
+#  Lists the plugin source folders a directory copy would skip, without copying anything
+##
+def preview_plugin_source_stripping(src_path):
+    for directory, dir_names, file_names in os.walk(src_path):
+        stripped = strip_plugin_source(directory, dir_names + file_names, dry_run=True)
+        # Do not descend into skipped folders, the same as shutil.copytree
+        dir_names[:] = [name for name in dir_names if name not in stripped]
+
+##
 #  Copies the files
 #  Files to be copied are defined in the build config file
+#  Directories are copied without the source code of the plugins they contain (see strip_plugin_source);
+#  the project's own /Source is never copied because it is not listed in the build config
 ##
 def copy_new_files(dry_run=False):
     for rel_path in FILES_TO_COPY:
@@ -142,8 +171,10 @@ def copy_new_files(dry_run=False):
         dest_path = CGI_REPO_ROOT / rel_path.lstrip('/')
         if src_path.is_dir():
             print(f"Would copy directory: {src_path} -> {dest_path}" if dry_run else f"Copying directory: {src_path} -> {dest_path}")
-            if not dry_run:
-                shutil.copytree(src_path, dest_path)
+            if dry_run:
+                preview_plugin_source_stripping(src_path)
+            else:
+                shutil.copytree(src_path, dest_path, ignore=strip_plugin_source)
         else:
             print(f"Would copy file: {src_path} -> {dest_path}" if dry_run else f"Copying file: {src_path} -> {dest_path}")
             if not dry_run:
